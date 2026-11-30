@@ -22,6 +22,13 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// Brass Compass hand-in preflight: check the screenshots beside this
+// file before copying a single byte. The dossier caps allow at most 4
+// shots of at most 256 KiB each, PNG or JPEG by their magic bytes; a
+// bad shot found here fails the run with the file named, instead of
+// surfacing later as a dossier refusal over the copied tree.
+preflightScreenshots(here);
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
@@ -159,6 +166,71 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
   }
   return found;
 }
+
+/**
+ * The preflight named above: screenshots/ beside this file must hold
+ * 1 to 4 plain image files, each at most 262,144 bytes, each starting
+ * with the PNG signature or the JPEG magic (FF D8 FF). Throws an Error
+ * naming the offending file on the first problem it finds.
+ */
+function preflightScreenshots(root: string): void {
+  const shotsDir = join(root, 'screenshots');
+  if (!existsSync(shotsDir)) throw new Error('preflight: screenshots/ is missing beside main.ts');
+  const names = readdirSync(shotsDir, { withFileTypes: true })
+    .filter((e) => e.isFile() && !e.name.startsWith('.'))
+    .map((e) => e.name)
+    .sort();
+  if (names.length === 0) throw new Error('preflight: screenshots/ holds no image');
+  if (names.length > 4) throw new Error(`preflight: screenshots/ holds ${names.length} images (max 4): ${names.join(', ')}`);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const name of names) {
+    const path = join(shotsDir, name);
+    const bytes = lstatSync(path).size;
+    if (bytes > 262144) throw new Error(`preflight: screenshots/${name} is ${bytes} bytes (max 262,144)`);
+    const head = Buffer.alloc(8);
+    const fd = openSync(path, 'r');
+    try {
+      readSync(fd, head, 0, 8, 0);
+    } finally {
+      closeSync(fd);
+    }
+    if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
+      throw new Error(`preflight: screenshots/${name} is neither a PNG nor a JPEG`);
+    }
+  }
+}
+
+/**
+ * After a successful hand-in, print what was handed in: every file
+ * under the output's game/ and screenshots/, plus dossier.json, one
+ * line each with its size, and a total. A local run is the only place
+ * this output is read, so it doubles as the hand-in receipt.
+ */
+function printManifest(outDir: string): void {
+  if (!existsSync(join(outDir, 'dossier.json'))) return;
+  const lines: string[] = [];
+  let total = 0;
+  const walk = (base: string, rel: string): void => {
+    for (const e of readdirSync(join(base, rel), { withFileTypes: true })) {
+      const path = rel === '' ? e.name : `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(base, path);
+      else if (e.isFile()) {
+        const bytes = lstatSync(join(base, path)).size;
+        total += bytes;
+        lines.push(`  ${path} (${bytes.toLocaleString('en-US')} bytes)`);
+      }
+    }
+  };
+  walk(outDir, 'game');
+  walk(outDir, 'screenshots');
+  const dossierBytes = lstatSync(join(outDir, 'dossier.json')).size;
+  total += dossierBytes;
+  lines.push(`  dossier.json (${dossierBytes.toLocaleString('en-US')} bytes)`);
+  console.log(`main.ts: handed in ${lines.length} files, ${total.toLocaleString('en-US')} bytes in all:`);
+  console.log(lines.join('\n'));
+}
+
+printManifest(out);
 
 /** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
 function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
